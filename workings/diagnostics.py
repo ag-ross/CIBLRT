@@ -80,7 +80,7 @@ from config import (
     T1_IRF, T1_SWEEP, SENSITIVITY_RHOS, IO3_TARGET, DT, DT_CSV,
     CI_LO, CI_HI, MC_RNG_SEED_IRF, MC_RNG_SEED_UNIT_IMPULSE,
 )
-from data import STATE_ORDER_BY_DESCRIPTOR
+from data import STATE_ORDER_BY_DESCRIPTOR, build_matrix
 from lrt import (
     susceptibility_matrix, perturbation_budget, delta_z_from_scenarios,
     io3_rescale_for_stability, impulse_response_curves,
@@ -99,6 +99,7 @@ BAND_FILE  = OUTPUT_DIR / "mc_peak_band.csv"
 IRF_PAIR = ("sc05", "sc03")   # the FIG_01 pair
 N_POLAR  = 4
 TWO_HOP_ANCHORS = ("sc03", "sc04")
+PERIPHERAL_DESCRIPTOR = "Industrial_Energy_Demand"
 
 
 def forward_budget(M: np.ndarray, dz: np.ndarray, t1: float) -> float:
@@ -124,6 +125,18 @@ def lambda_diag(W_raw: np.ndarray, rho: float) -> np.ndarray:
     W, _ = io3_rescale_for_stability(W_raw, rho)
     M = W - np.eye(W.shape[0])
     return np.diag(np.linalg.solve(M.T, -np.eye(W.shape[0])))
+
+
+def descriptor_consistency(matrix, scenario: Dict[str, str], names: List[str]) -> np.ndarray:
+    """Impact sum of the active state minus the largest impact sum among the other states."""
+    out = np.zeros(len(names))
+    for j, tgt in enumerate(names):
+        theta = {
+            state: sum(matrix.get_impact(src, scenario[src], tgt, state) for src in names if src != tgt)
+            for state in STATE_ORDER_BY_DESCRIPTOR[tgt]
+        }
+        out[j] = theta[scenario[tgt]] - max(v for state, v in theta.items() if state != scenario[tgt])
+    return out
 
 
 def _write_csv(path: Path, header: List[str], rows: List[list], label: str) -> None:
@@ -234,6 +247,25 @@ def main() -> None:
         o, d = pair.split("->")
         for c in TWO_HOP_ANCHORS:
             add("two_hop_second_leg_at_origin", perturbation_budget(lrt[o]["M"], dz(c, d), T1_IRF), f"{pair} via {c}")
+
+    matrix = build_matrix()
+    off    = ~np.eye(N, dtype=bool)
+    for t in tags:
+        W_raw, W_t, Lam = lrt[t]["W_raw"], lrt[t]["W"], lrt[t]["Lambda"]
+        c = descriptor_consistency(matrix, lrt[t]["scenario"], names)
+        add("descriptor_consistency_min", float(c.min()), t)
+        add("best_non_active_impact_sum_mean", float((W_raw.sum(axis=1) - c).mean()), t)
+        add("consistency_drift_max_real_part", float(np.linalg.eigvals(W_raw - np.diag(c)).real.max()), t)
+        add("consistency_drift_rescaled_coupling_max_real_part", float(np.linalg.eigvals(W_t - np.diag(c)).real.max()), t)
+        for j in np.flatnonzero(np.diag(Lam) < 0):
+            add("two_step_share_of_self_feedback", float((W_t @ W_t)[j, j] / (Lam[j, j] - 1.0)), t, names[j])
+        leverage = (np.abs(Lam) * off).sum(axis=1)
+        add("leverage_active_sum_spearman_positive", float(spearmanr(leverage, np.clip(W_raw, 0, None).sum(axis=0)).correlation), t)
+        add("leverage_active_sum_spearman_absolute", float(spearmanr(leverage, np.abs(W_raw).sum(axis=0)).correlation), t)
+        add("lambda_opposite_sign_to_direct_score_pairs", int(((np.sign(Lam) * np.sign(W_raw.T) < 0) & off).sum()), t)
+    p = names.index(PERIPHERAL_DESCRIPTOR)
+    add("direct_score_on_shocked", float(sc["W_raw"][i, p]), SCENARIO_TAG, PERIPHERAL_DESCRIPTOR)
+    add("lambda_on_shocked", float(sc["Lambda"][p, i]), SCENARIO_TAG, PERIPHERAL_DESCRIPTOR)
 
     _write_csv(OUT_FILE, ["name", "scenario", "descriptor", "value"], rows, f"{len(rows)} diagnostics")
     for row in rows:
